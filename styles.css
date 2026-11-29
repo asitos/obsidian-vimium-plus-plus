@@ -1,4 +1,4 @@
-/* ---- Vimium for Obsidian ---- */
+/* ---- Vimium+ for Obsidian ---- */
 
 /* Overlay container holding all hint markers. Fixed to the viewport so marker
    positions can be computed straight from getBoundingClientRect(). */
@@ -9,9 +9,7 @@
 	z-index: var(--layer-popover, 30);
 }
 
-/* A single hint label sitting at the top-left of its target element.
-   The Vimium-yellow defaults are exposed as custom properties so themes and
-   snippets can restyle the markers. */
+/* A single hint label sitting at the top-left of its target element. */
 .vimium-hint-marker {
 	position: fixed;
 	display: inline-block;
@@ -30,43 +28,150 @@
 	pointer-events: none;
 }
 
-/* The portion of a hint the user has already typed. */
 .vimium-hint-marker .vimium-hint-typed {
 	color: var(--vimium-hint-typed-fg, #d4a017);
 	opacity: 0.55;
 }
 
-/* Markers whose label no longer matches the typed prefix. */
 .vimium-hint-marker.vimium-hint-filtered {
 	display: none;
 }
 
-/* The hint-target-selectors textarea in the settings tab. */
+/* Scoped Reading-view Find HUD (bottom-right, Vimium-style). */
+.vimium-find-hud {
+	position: fixed;
+	right: 16px;
+	bottom: 28px;
+	z-index: var(--layer-popover, 30);
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 10px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	font-family: var(--font-monospace, monospace);
+	font-size: var(--font-ui-small, 13px);
+	box-shadow: var(--shadow-s, 0 4px 12px rgba(0, 0, 0, 0.3));
+}
+
+.vimium-find-prefix {
+	color: var(--text-accent);
+	font-weight: 700;
+}
+
+.vimium-find-input {
+	width: 220px;
+	border: none !important;
+	background: transparent !important;
+	box-shadow: none !important;
+	padding: 2px 0 !important;
+	color: var(--text-normal);
+	font-family: var(--font-monospace, monospace);
+	font-size: var(--font-ui-small, 13px);
+}
+
+.vimium-find-count {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller, 11px);
+	min-width: 34px;
+	text-align: right;
+}
+
+::highlight(vimium-find-all) {
+	background-color: rgba(255, 225, 0, 0.38);
+	color: inherit;
+}
+
+::highlight(vimium-find-current) {
+	background-color: rgba(255, 145, 40, 0.72);
+	color: inherit;
+}
+
+/* ? Help modal */
+.vimium-help-modal {
+	width: min(860px, 92vw);
+}
+
+.vimium-help-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+	gap: 14px 24px;
+	max-height: 70vh;
+	overflow-y: auto;
+	padding-right: 4px;
+}
+
+.vimium-help-section h4 {
+	margin: 0 0 6px;
+	font-size: var(--font-ui-small, 13px);
+	color: var(--text-accent);
+	border-bottom: 1px solid var(--background-modifier-border);
+	padding-bottom: 3px;
+}
+
+.vimium-help-table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+.vimium-help-table td {
+	padding: 2px 4px;
+	vertical-align: top;
+	font-size: var(--font-ui-smaller, 12px);
+}
+
+.vimium-help-key {
+	width: 78px;
+	white-space: nowrap;
+}
+
+.vimium-help-key kbd {
+	display: inline-block;
+	padding: 1px 5px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 4px;
+	background: var(--background-secondary);
+	font-family: var(--font-monospace, monospace);
+	font-size: 11px;
+}
+
+.vimium-help-desc {
+	color: var(--text-muted);
+}
+
+.vimium-help-footer {
+	margin-top: 12px;
+	padding-top: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller, 12px);
+}
+
+/* Settings controls */
 .vimium-selectors-input {
 	width: 100%;
 	font-family: var(--font-monospace, monospace);
 }
 
-/* Muted path/URL line under a suggestion title in the b/B/O open dialogs. */
 .vimium-omni-detail {
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller, 12px);
 }
 
-/* One row in the custom key bindings list: key sequence field + command button. */
 .vimium-keybinding-row .vimium-keybinding-key {
 	width: 8em;
 	text-align: center;
 	font-family: var(--font-monospace, monospace);
 }
 
-/* The shell-command template field in a terminal command row. */
 .vimium-terminal-row .vimium-terminal-command {
 	width: 24em;
 	font-family: var(--font-monospace, monospace);
 }
 
-/* Small status pill shown while a mode is active. Reading uses the theme accent. */
+/* Mode indicator pill */
 .vimium-mode-indicator {
 	padding: 2px 10px;
 	border-radius: 6px;
@@ -77,14 +182,22 @@
 	pointer-events: none;
 }
 
-/* Editing mode (vim normal): green. */
 .vimium-mode-indicator.mod-normal {
 	background: rgba(var(--color-green-rgb), 0.18);
 	color: var(--color-green);
 }
 
-/* Vim insert mode inside editing: blue. */
 .vimium-mode-indicator.mod-insert {
 	background: rgba(var(--color-blue-rgb), 0.18);
 	color: var(--color-blue);
+}
+
+.vimium-mode-indicator.mod-visual {
+	background: rgba(var(--color-purple-rgb), 0.18);
+	color: var(--color-purple);
+}
+
+.vimium-mode-indicator.mod-find {
+	background: rgba(var(--color-yellow-rgb), 0.18);
+	color: var(--color-yellow);
 }
