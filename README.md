@@ -1,4 +1,4 @@
-# obsidian-vimium-plus-plus
+# vimium++
 
 a fork of [vimburton/obsidian-vimium-plus](https://github.com/vimburton/obsidian-vimium-plus) that brings full [vimium](https://github.com/philc/vimium) parity and a bunch of extra vim-style bindings to obsidian.
 
