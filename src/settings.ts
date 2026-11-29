@@ -8,35 +8,20 @@ import {
 	Setting,
 	TextComponent,
 } from "obsidian";
+import {
+	BUILTIN_KEYS,
+	BUILTIN_SPECS,
+	tokenizeSequence,
+	tokensEqual,
+	tokensStartWith,
+} from "./keys";
 import type VimiumPlugin from "./main";
 
-/** Built-in reading-mode keys and what they do; used to warn before a custom binding shadows one. */
-export const BUILTIN_KEYS: Record<string, string> = {
-	f: "show click hints",
-	F: "show click hints in a new tab",
-	j: "scroll down",
-	k: "scroll up",
-	J: "next tab",
-	K: "previous tab",
-	d: "half-page down",
-	u: "half-page up",
-	g: "jump to top (gg)",
-	G: "jump to bottom",
-	i: "enter editing mode",
-	b: "bookmark search",
-	B: "bookmark search in a new tab",
-	O: "omnibar in a new tab",
-	H: "go back in history",
-	L: "go forward in history",
-	"/": "search current file",
-	t: "new tab",
-	x: "close tab",
-	X: "restore closed tab",
-};
+export { BUILTIN_KEYS };
 
 /** A user-defined key that runs a command palette command in reading mode. */
 export interface KeyBinding {
-	/** KeyboardEvent.key value, e.g. "x", "X", "ArrowDown". Empty = unset. */
+	/** Key sequence or Vimium notation, e.g. "x", "gT", "<a-x>". Empty = unset. */
 	key: string;
 	/** Command id, e.g. "editor:toggle-bold". Empty = unset. */
 	commandId: string;
@@ -59,7 +44,7 @@ export interface VimiumSettings {
 	selectors: string[];
 	/** Font size (px) of hint markers. */
 	hintFontSize: number;
-	/** Pixels scrolled per j/k press. */
+	/** Pixels scrolled per j/k/h/l press. */
 	scrollStep: number;
 	/** Force every opened note into Reading view (the Vimium layer). */
 	forceReadingView: boolean;
@@ -87,11 +72,19 @@ export const DEFAULT_SELECTORS = [
 	".menu-item",
 	// Rendered note content (Reading view)
 	".markdown-preview-view a",
+	".markdown-preview-view a[href]",
 	".markdown-preview-view .internal-link",
 	".markdown-preview-view .external-link",
 	".markdown-preview-view .tag",
 	".markdown-preview-view .task-list-item-checkbox",
+	".markdown-preview-view .callout-title",
+	".markdown-preview-view .collapse-indicator",
+	".markdown-preview-view summary",
 	".markdown-preview-view button",
+	'.markdown-preview-view [role="button"]',
+	".markdown-preview-view input",
+	".markdown-preview-view textarea",
+	".markdown-preview-view select",
 	".markdown-embed-link",
 ];
 
@@ -105,18 +98,7 @@ export const DEFAULT_SETTINGS: VimiumSettings = {
 	enableNativeVim: true,
 	showModeIndicator: true,
 	enableWebviewIntegration: true,
-	keyBindings: [
-		{
-			key: "p",
-			commandId: "command-palette:open",
-			commandName: "Command palette: Open command palette",
-		},
-		{
-			key: "o",
-			commandId: "switcher:open",
-			commandName: "Quick switcher: Open quick switcher",
-		},
-	],
+	keyBindings: [],
 	terminalCommands: [],
 };
 
@@ -201,11 +183,10 @@ export class VimiumSettingTab extends PluginSettingTab {
 						const cleaned = [
 							...new Set(value.toLowerCase().replace(/[^a-z]/g, "")),
 						].join("");
-						this.plugin.settings.hintChars = cleaned || DEFAULT_SETTINGS.hintChars;
+						this.plugin.settings.hintChars =
+							cleaned || DEFAULT_SETTINGS.hintChars;
 						await this.plugin.saveSettings();
 					});
-				// Show what was actually saved (deduped/lowercased, or the
-				// default if the field was emptied).
 				text.inputEl.addEventListener("blur", () => {
 					text.setValue(this.plugin.settings.hintChars);
 				});
@@ -226,7 +207,7 @@ export class VimiumSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Scroll step")
-			.setDesc("Pixels scrolled per j / k press.")
+			.setDesc("Pixels scrolled per j / k / h / l press.")
 			.addSlider((slider) =>
 				slider
 					.setLimits(20, 300, 10)
@@ -239,7 +220,9 @@ export class VimiumSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Force Reading view")
-			.setDesc("Open every note in Reading view so the Vimium layer is always active by default. Changes the editor's global default view mode; the previous value is restored when this is turned off or the plugin is disabled.")
+			.setDesc(
+				"Open every note in Reading view so the Vimium layer is always active by default. Changes the editor's global default view mode; the previous value is restored when this is turned off or the plugin is disabled."
+			)
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.forceReadingView)
@@ -252,7 +235,9 @@ export class VimiumSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Enable native Vim")
-			.setDesc("Turn on Obsidian's built-in Vim key bindings so 'i' drops you into a Vim editor. Changes the editor's global Vim setting; the previous value is restored when this is turned off or the plugin is disabled.")
+			.setDesc(
+				"Turn on Obsidian's built-in Vim key bindings so 'i' drops you into a Vim editor. Changes the editor's global Vim setting; the previous value is restored when this is turned off or the plugin is disabled."
+			)
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.enableNativeVim)
@@ -278,7 +263,9 @@ export class VimiumSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Web viewer integration")
-			.setDesc("Inject the vim keys (scrolling, hints, tab switching) into Web viewer pages. Custom key bindings and terminal commands still require focus to be outside the page.")
+			.setDesc(
+				"Inject vim keys, hints, find, visual selection, and marks into Web viewer pages. Custom key bindings and terminal commands still require focus to be outside the page."
+			)
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.enableWebviewIntegration)
@@ -291,7 +278,9 @@ export class VimiumSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName("Hint target selectors")
-			.setDesc("One CSS selector per line. Visible elements matching any selector become hint targets.")
+			.setDesc(
+				"One CSS selector per line. Visible elements matching any selector become hint targets."
+			)
 			.addTextArea((text) => {
 				text
 					.setValue(this.plugin.settings.selectors.join("\n"))
@@ -313,7 +302,7 @@ export class VimiumSettingTab extends PluginSettingTab {
 	private displayKeyBindings(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName("Custom key bindings").setHeading();
 		containerEl.createEl("p", {
-			text: "Bind a key — or a sequence like gT — to any command from the command palette. Active in reading mode. Custom bindings override the built-in keys (you'll be asked to confirm).",
+			text: "Bind a key, sequence (like gT), or modified key (like <a-x> or <c-k>) to any command palette command in reading mode. Custom bindings override built-in keys.",
 			cls: "setting-item-description",
 		});
 
@@ -334,9 +323,7 @@ export class VimiumSettingTab extends PluginSettingTab {
 						this.plugin.settings.keyBindings.some(
 							(other) => other !== binding && other.key === key
 						) ||
-						this.plugin.settings.terminalCommands.some(
-							(t) => t.key === key
-						)
+						this.plugin.settings.terminalCommands.some((t) => t.key === key)
 				);
 			});
 
@@ -401,8 +388,7 @@ export class VimiumSettingTab extends PluginSettingTab {
 					(key) =>
 						this.plugin.settings.terminalCommands.some(
 							(other) => other !== cmd && other.key === key
-						) ||
-						this.plugin.settings.keyBindings.some((b) => b.key === key)
+						) || this.plugin.settings.keyBindings.some((b) => b.key === key)
 				);
 			});
 
@@ -439,12 +425,6 @@ export class VimiumSettingTab extends PluginSettingTab {
 		});
 	}
 
-	/**
-	 * Wire a key-sequence text field. Committed on blur/Enter, not per
-	 * keystroke, so a sequence like "gT" is validated as a whole. Rejects keys
-	 * already bound elsewhere and asks for confirmation before shadowing or
-	 * delaying a built-in key.
-	 */
 	private attachKeySequenceField(
 		text: TextComponent,
 		getKey: () => string,
@@ -467,21 +447,41 @@ export class VimiumSettingTab extends PluginSettingTab {
 				if (ok) apply();
 				else text.setValue(getKey());
 			};
-			const first = newKey.charAt(0);
-			if ((newKey.length === 1 && BUILTIN_KEYS[newKey]) || newKey === "gg") {
-				const shadowed = newKey === "gg" ? "gg" : newKey;
+
+			const tokens = tokenizeSequence(newKey);
+			if (tokens.length === 0) {
+				apply();
+				return;
+			}
+
+			const exactBuiltin = BUILTIN_SPECS.find((s) =>
+				tokensEqual(tokenizeSequence(s.seq), tokens)
+			);
+			const shorterShadowed = BUILTIN_SPECS.find(
+				(s) =>
+					tokenizeSequence(s.seq).length < tokens.length &&
+					tokensStartWith(tokens, tokenizeSequence(s.seq))
+			);
+			const longerDelayed = BUILTIN_SPECS.find(
+				(s) =>
+					tokenizeSequence(s.seq).length > tokens.length &&
+					tokensStartWith(tokenizeSequence(s.seq), tokens)
+			);
+
+			if (exactBuiltin) {
 				new ConfirmKeyModal(
 					this.app,
 					"Override built-in key?",
-					`"${shadowed}" is a built-in key (${BUILTIN_KEYS[first]}). Binding a command to it will override the built-in action in reading mode.`,
+					`"${newKey}" is a built-in binding (${exactBuiltin.desc}). Binding a command to it will override the built-in action in reading mode.`,
 					"Override",
 					done
 				).open();
-			} else if (newKey.length > 1 && BUILTIN_KEYS[first]) {
+			} else if (shorterShadowed || longerDelayed) {
+				const hit = shorterShadowed ?? longerDelayed!;
 				new ConfirmKeyModal(
 					this.app,
 					"Delay built-in key?",
-					`This sequence starts with "${first}", a built-in key (${BUILTIN_KEYS[first]}). While the plugin waits for the rest of the sequence, the built-in action will only run after a short chord timeout.`,
+					`This sequence overlaps with built-in "${hit.seq}" (${hit.desc}), which will delay activation by the chord timeout.`,
 					"Bind anyway",
 					done
 				).open();
