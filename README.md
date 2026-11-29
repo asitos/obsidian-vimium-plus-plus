@@ -1,88 +1,134 @@
-# Vimium+
+# obsidian-vimium-plus-plus
 
-A Vimium-FF–style keyboard layer for Obsidian. It gives you two modes:
+a fork of [vimburton/obsidian-vimium-plus](https://github.com/vimburton/obsidian-vimium-plus) that brings full [vimium](https://github.com/philc/vimium) parity and a bunch of extra vim-style bindings to obsidian.
 
-- **Reading mode** (the Vimium layer — the default): every note opens in Reading view. Scroll with `j`/`k`, jump around with `f` click-hints, and never touch the mouse.
-- **Editing mode**: press `i` to drop into the editor, where Obsidian's built-in **Vim** key bindings take over. **Double-press `Escape`** to come back to Reading mode.
+- **actual vimium parity**: fixes `yf` to yank links/paths to clipboard, fixes `J`/`K` tab direction (`J` prev, `K` next), adds count prefixes (`5j`, `2gt`), `o`/`T`/`:`/`ge`/`gE` omnibar & switchers, `yy`/`yu`/`p`/`P` clipboard flows, `<a-f>` multi-link queue hints, `yl` link text yanking, and `?` live help modal
+- **external & obsidian-first extras**: adds `gx` (open active web viewer page in your browser or active note in your system default app), spatial split switching (`gh`/`gj`/`gk`/`gl`), heading jumps (`[h`/`]h`/`[[`/`]]`), raw source toggle (`gs`), tab pinning/duplicating/moving/popout, and zoom controls
+- **reading-view find, visual mode & marks**: adds scoped `/` find with `n`/`N`/`*`/`#`, `v`/`V`/`c` visual & caret text selection in reading view, and local (`a-z`) + global (`A-Z`) marks
+- **full web viewer parity**: brings hints (`f`/`F`/`<a-f>`/`yf`/`yl`), find, visual mode, marks, zoom, mute, reload, and tab actions inside obsidian's web viewer tabs too
 
-![Click hints shown over links, tabs, and the file tree after pressing `f`](assets/hints.png)
+![click hints shown over links, tabs, and the file tree after pressing f](assets/hints.png)
 
-> Not affiliated with the [Vimium](https://github.com/philc/vimium) browser extension or the existing Vimium community plugin — this is an independent reimplementation of the Vimium idea for Obsidian.
+## modes
 
-## Keybindings (Reading mode)
+- **reading mode** (default): notes stay in reading view so vimium navigation, hints, find, marks, and tab/split controls work everywhere without touching the mouse
+- **editing mode**: press `i` to switch the note into live preview with obsidian's built-in vim bindings (`h j k l`, insert, etc.); press `Esc` in normal mode to jump right back to reading mode
+- **visual / caret mode**: press `v` or `V` in reading view (or web viewer) to select and yank text with vim motions without even leaving reading view
 
-| Key | Action |
+## keybindings (reading mode)
+
+prefix most scrolling, hint, find, and tab commands with a number (like `5j`, `2d`, `3gt`, `2<<`).
+
+### page navigation & scrolling
+
+| key | what it does |
 | --- | --- |
-| `f` | Show click hints; type the letters to click that element (links, buttons, tabs, ribbon, file tree, checkboxes…). |
-| `Shift`+`F` | Same hints, but open the chosen link in a **new tab**. |
-| `j` / `k` | Scroll down / up. |
-| `d` / `u` | Scroll a half-page down / up. |
-| `g g` / `Shift`+`G` | Jump to top / bottom. |
-| `Shift`+`J` / `Shift`+`K` | Switch to the next / previous tab. |
-| `b` / `Shift`+`B` | Fuzzy-search your bookmarks; open the pick in the current / a new tab. |
-| `Shift`+`O` | Omnibar: open a bookmark, recent file, or typed URL in a new tab. |
-| `Shift`+`H` / `Shift`+`L` | Go back / forward in history. |
-| `/` | Search the current file. |
-| `t` | Open a new tab. |
-| `x` / `Shift`+`X` | Close the current tab / restore closed tabs. |
-| `i` | Enter editing mode (focus the editor; native Vim active). |
-| `Esc` `Esc` | (In editing mode) return to Reading mode. |
+| `j` / `k` / `h` / `l` | scroll down / up / left / right |
+| `d` / `u` (or `Ctrl`+`d` / `Ctrl`+`u`) | scroll half-page down / up |
+| `Ctrl`+`y` | scroll up by step |
+| `g g` / `Shift`+`G` | jump to top / bottom |
+| `0` / `z H` | scroll to far left |
+| `$` / `z L` | scroll to far right |
+| `z h` / `z l` | scroll left / right |
+| `z z` | center the scroll view |
+| `r` / `Shift`+`R` | rerender note or reload / hard-reload web viewer |
+| `y y` | copy active note's vault-relative path (or current web URL) |
+| `y u` | copy `obsidian://open` URI for active note (or web URL) |
+| `p` / `Shift`+`P` | open copied path, wikilink, or URL in current / new tab |
+| `g x` | open active web viewer URL in browser, or active note in default app |
+| `g i` | focus first visible text input |
+| `[ [` / `] ]` | jump to previous / next heading (or prev / next page link in web viewer) |
+| `[ h` / `] h` | jump to previous / next heading |
+| `g u` / `g U` | reveal note in file explorer / collapse explorer (or go up URL / root in web viewer) |
+| `g s` | toggle raw markdown source mode (or `view-source:` in web viewer) |
+| `i` | enter editing mode (cursor lands near viewport center) |
 
-Any key — or a multi-key sequence like `gT` — can be bound to any command-palette command under **Settings → Vimium+ → Custom key bindings**. Type the keys as plain text; each character is one keypress. Two bindings ship by default: `o` (quick switcher) and `p` (command palette) — remap or remove them as you like. Custom bindings take priority over the built-in keys above; the settings dialog asks for confirmation before you shadow a built-in (or start a sequence with one, which delays it by the chord timeout).
+### link hints
 
-While hints are showing: type the label to activate, `Backspace` to correct, `Esc` to cancel. Holding `Shift` on the **last** letter of a label opens that target in a new tab (even if you started with plain `f`).
+while hints are active: type the label to run, `Backspace` to undo a letter, `Esc` to cancel, or hold `Shift` on the final letter of `f` to open in a new tab.
 
-## Web viewer tabs
+| key | what it does |
+| --- | --- |
+| `f` | show hints and click/focus target in current tab |
+| `Shift`+`F` | show hints and open target in new tab |
+| `Alt`+`f` | queue mode: keep opening hinted links in background tabs until `Esc` |
+| `y f` | yank hinted link URL or resolved vault path to clipboard |
+| `y l` | yank hinted element's visible text to clipboard |
 
-The vim keys also work inside pages opened with Obsidian's core **Web viewer** plugin. Web pages render in a separate Electron webview that the plugin can't reach directly, so a small self-contained script is injected into each page instead (toggleable in settings as **Web viewer integration**).
+### find
 
-Inside a page: `j`/`k`/`d`/`u`/`gg`/`G` scroll, `f`/`F` show hints over the page's links and controls (`F` opens the link in a new Web viewer tab), `H`/`L` go back/forward in the page's history, and `J`/`K`/`t`/`x` switch/open/close Obsidian tabs. Typing in a page's text field passes keys through as usual; `Esc` blurs the field, and `Esc` again hands focus back to Obsidian.
+| key | what it does |
+| --- | --- |
+| `/` | open scoped find bar in current note or web page (`\r` toggles regex, smartcase on) |
+| `n` / `Shift`+`N` | jump to next / previous match |
+| `*` / `#` | find currently selected text forward / backward |
 
-Limitations: custom key bindings and terminal commands don't fire while the page itself has focus (the page-to-Obsidian channel is intentionally restricted to a small fixed set of actions, since a malicious page could forge it) — press `Esc` first, then they work as normal. Hints cover the page's top frame only, and some pages (PDFs, error pages) refuse script injection entirely.
+### omnibar, switchers & commands
 
-## How the modes map to Obsidian
+| key | what it does |
+| --- | --- |
+| `o` / `Shift`+`O` | omnibar (bookmarks, recent notes, all vault files, or typed URLs) in current / new tab |
+| `b` / `Shift`+`B` | fuzzy-search bookmarks in current / new tab |
+| `Shift`+`T` | switch between open tabs |
+| `:` | open obsidian command palette |
+| `g e` / `g E` | edit current note path or web URL in omnibar (current / new tab) |
 
-The plugin ties "command mode" to Obsidian's **Reading view** rather than a fragile focus heuristic. It forces every note to open in Reading view (toggleable in settings) and turns on Obsidian's native Vim key bindings, so `i` lands you in a real Vim editor. Both overridden settings are restored when you disable the plugin.
+### history, tabs, splits & zoom
 
-The double-Escape exit is timing-based: the first `Esc` is left for Vim (insert→normal); a second `Esc` within the timeout (default 400 ms, configurable) flips the note back to Reading view.
+| key | what it does |
+| --- | --- |
+| `Shift`+`H` / `Shift`+`L` | go back / forward in history |
+| `Shift`+`J` / `g T` | switch to previous tab |
+| `Shift`+`K` / `g t` | switch to next tab |
+| `^` | jump to previously visited tab |
+| `g 0` / `g $` | jump to first / last tab in current group |
+| `< <` / `> >` | move current tab left / right |
+| `t` / `y t` | open new tab / duplicate current tab |
+| `x` / `Shift`+`X` | close tab / restore closed tab |
+| `Shift`+`W` | move current tab to a new popout window |
+| `Alt`+`p` / `g p` | pin or unpin current tab |
+| `Alt`+`m` | mute or unmute active web viewer tab |
+| `g f` / `g F` | cycle visible split panes / jump to main pane |
+| `g h` / `g j` / `g k` / `g l` | focus split pane left / below / above / right |
+| `z i` / `z o` / `z 0` | zoom in / out / reset zoom |
 
-## Settings
+### marks
 
-Hint characters, hint font size, scroll step, force-Reading-view toggle, native-Vim toggle, double-Escape timeout, mode-indicator toggle, Web viewer integration toggle, and the list of CSS selectors that become hint targets.
+| key | what it does |
+| --- | --- |
+| `m` + `a-z` / `A-Z` | set local scroll mark (`a-z`) or vault-wide persistent global mark (`A-Z`) |
+| `` ` `` or `'` + char | jump to mark (`` `` `` or `''` jumps back before last `gg` / `G` / `/` / heading jump) |
 
-## Build
+### visual & caret mode
 
-Requires Node.js (18+).
+| key | what it does |
+| --- | --- |
+| `v` / `Shift`+`V` | enter visual/caret mode or visual-line mode in reading view |
+| `h` / `j` / `k` / `l` / `w` / `b` / `e` / `0` / `$` / `g g` / `Shift`+`G` | move or extend selection |
+| `o` / `v` / `Shift`+`V` / `c` | swap selection ends / switch between visual, line, and caret modes |
+| `y` / `Enter` / `Shift`+`Y` | copy selection (or whole line) to clipboard and exit |
+| `p` / `Shift`+`P` | copy selection and open it as a note/URL in current / new tab |
+
+### misc & custom bindings
+
+| key | what it does |
+| --- | --- |
+| `?` | toggle the in-app keybindings help overlay |
+
+you can bind any key, multi-key sequence (like `gT`), or modified key (like `<a-x>` or `<c-k>`) to obsidian commands or shell terminal commands (`{{path}}`, `{{folder}}`, `{{vault}}`) under **settings → vimium+**. custom bindings override built-ins when defined.
+
+## web viewer tabs
+
+when **web viewer integration** is enabled, vimium+ injects a lightweight self-contained controller into obsidian's core web viewer tabs. scrolling, hints (`f`, `F`, `Alt`+`f`, `yf`, `yl`), find (`/`, `n`, `N`, `*`, `#`), visual selection (`v`, `V`), marks, zoom, mute, reload, history, `gx`, and obsidian tab/pane keys all work inside web pages. `Esc` blurs focused page inputs, and a second `Esc` returns focus to obsidian.
+
+## build & install
+
+requires node.js 18+.
 
 ```bash
 npm install
-npm run dev      # esbuild watch → main.js
+npm run dev      # esbuild watch -> main.js
 npm run build    # type-check + production bundle
 ```
 
-## Install into a vault
-
-Copy (or symlink) `manifest.json`, `main.js`, and `styles.css` into:
-
-```
-<your-vault>/.obsidian/plugins/vimium-plus/
-```
-
-Then enable **Vimium+** under Settings → Community plugins (turn on community plugins first if needed).
-
-For active development, symlink the repo so each rebuild is picked up:
-
-```bash
-ln -s "$(pwd)" "<your-vault>/.obsidian/plugins/vimium-plus"
-```
-
-…and reload Obsidian (or use the Hot-Reload plugin) after each build.
-
-## Verify it works
-
-1. Open any note → it appears in **Reading view**.
-2. `j`/`k` scroll; `d`/`u` half-page; `gg`/`G` top/bottom; `Shift`+`J`/`Shift`+`K` switch tabs.
-3. Press `f` → hint letters appear over links/buttons (in the note **and** on tabs/ribbon/file tree); type a label to click it; `Esc` cancels. `Shift`+`F` opens the link in a new tab.
-4. Press `i` → the note switches to the editor, focused, with native Vim (`h j k l`, `i` to insert).
-5. Double-press `Esc` → back to Reading mode.
-6. Typing in the search box is **not** hijacked by `j`/`k`/`f`.
+copy or symlink `manifest.json`, `main.js`, and `styles.css` into `<your-vault>/.obsidian/plugins/vimium-plus/`, then enable **vimium+** under settings → community plugins.
