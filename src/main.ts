@@ -1,19 +1,32 @@
-import { MarkdownView, Plugin } from "obsidian";
+import { MarkdownView, Platform, Plugin } from "obsidian";
+import { runTerminalCommand } from "./exec";
+import { FindController } from "./find";
+import { HelpModal } from "./help";
+import { HintEngine, HintMode } from "./hints/hint-engine";
+import {
+	KeyChordEngine,
+	SequenceTarget,
+	isVimEscape,
+	normalizeKeyEvent,
+	tokenizeSequence,
+} from "./keys";
+import { MarkManager } from "./marks";
+import { ModeManager } from "./mode";
+import {
+	OmniOpenModal,
+	TabSwitcherModal,
+	collectAllOmniItems,
+	collectBookmarkItems,
+} from "./omnibar";
+import { Scroller } from "./scroll";
 import {
 	DEFAULT_SETTINGS,
 	VimiumSettings,
 	VimiumSettingTab,
 } from "./settings";
-import { ModeManager } from "./mode";
-import { HintEngine } from "./hints/hint-engine";
-import { Scroller } from "./scroll";
+import { VisualController } from "./visual";
 import { WebviewBridge } from "./webview";
-import {
-	OmniOpenModal,
-	collectBookmarkItems,
-	collectRecentFileItems,
-} from "./omnibar";
-import { runTerminalCommand } from "./exec";
+import { WorkspaceActions } from "./workspace-actions";
 
 export default class VimiumPlugin extends Plugin {
 	settings!: VimiumSettings;
@@ -21,20 +34,17 @@ export default class VimiumPlugin extends Plugin {
 	private modeManager!: ModeManager;
 	private hintEngine!: HintEngine;
 	private scroller!: Scroller;
+	private actions!: WorkspaceActions;
+	private marks!: MarkManager;
+	private find!: FindController;
+	private visual!: VisualController;
 	private webviewBridge!: WebviewBridge;
+	private chordEngine!: KeyChordEngine;
 
 	private indicatorEl: HTMLElement | null = null;
-	// Whether the native Vim layer is currently in insert mode.
 	private vimInsert = false;
-	// Editors whose vim adapter we subscribed to, so we can unsubscribe on unload.
 	private vimBoundCms = new Set<VimAwareCm>();
-	// Keys buffered while they are still a prefix of some key sequence.
-	private pendingKeys = "";
-	private pendingTimer: number | null = null;
 
-	// Editor config we override and must restore on unload. Tracked with
-	// explicit "did we change it" flags: the previous value may legitimately be
-	// undefined (config key never set), so it can't double as the flag.
 	private vimModeChanged = false;
 	private prevVimMode: unknown = false;
 	private viewModeChanged = false;
@@ -50,38 +60,68 @@ export default class VimiumPlugin extends Plugin {
 			this.refreshModeIndicator()
 		);
 		this.scroller = new Scroller(this.app);
-		this.webviewBridge = new WebviewBridge(
+		this.actions = new WorkspaceActions(this.app, this.scroller);
+		this.marks = new MarkManager(
 			this.app,
-			() => this.settings,
+			this.scroller,
+			() => this.refreshModeIndicator(),
+			(url) => this.webviewBridge.openUrl(null, url, true)
+		);
+		this.find = new FindController(this.scroller, this.marks, () =>
+			this.refreshModeIndicator()
+		);
+		this.visual = new VisualController(
+			this.app,
+			this.scroller,
+			this.find,
+			() => this.refreshModeIndicator(),
+			(url, newTab) => this.navigateWebviewIfActive(url, newTab)
+		);
+		this.webviewBridge = new WebviewBridge(this.app, () => this.settings, {
+			onGuestStateChange: () => this.refreshModeIndicator(),
+			onTabAction: (action, count) => this.handleTabAction(action, count),
+			onPaneAction: (action, count) => this.handlePaneAction(action, count),
+			onUiAction: (target, url) => this.handleUiAction(target, url),
+			onOpenExternal: (url) => this.actions.openExternalUrl(url),
+			onPaste: (newTab) =>
+				void this.actions.openCopiedTarget(newTab, (u, nt) =>
+					this.navigateWebviewIfActive(u, nt)
+				),
+			onMark: (mode, ch, url, pos) => {
+				const wv = this.webviewBridge.activeWebview();
+				this.marks.applyWebMark(mode, ch, url, pos, (targetPos) => {
+					if (wv) this.webviewBridge.setScroll(wv, targetPos);
+				});
+			},
+		});
+		this.chordEngine = new KeyChordEngine(
+			() => this.sequenceTargets(),
 			() => this.refreshModeIndicator()
 		);
 
 		this.applyEditorConfig();
-
 		this.addSettingTab(new VimiumSettingTab(this.app, this));
 
-		// Capture-phase so we intercept before CodeMirror / Obsidian handlers.
-		// Bound per window so pop-out windows work too.
 		this.bindWindow(activeDocument);
 		this.registerEvent(
 			this.app.workspace.on("window-open", (win) => this.bindWindow(win.doc))
 		);
 
-		// Keep newly-activated notes in Reading view while in reading mode.
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", (leaf) => {
+				this.chordEngine.reset();
+				this.marks.cancel();
+				this.visual.exit(false);
+				this.find.destroy();
+				this.actions.recordLeafVisit(leaf);
 				this.watchVimMode();
 				this.webviewBridge.ensureAll();
-				// syncFromView no-ops on non-markdown views, so webview leaves
-				// need the indicator refreshed here.
 				this.refreshModeIndicator();
 				void this.modeManager
 					.forceReading(leaf)
 					.then(() => this.modeManager.syncFromView());
 			})
 		);
-		// External view-mode toggles (pencil icon, Ctrl+E) must not leave the
-		// mode state stale.
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
 				this.watchVimMode();
@@ -100,6 +140,7 @@ export default class VimiumPlugin extends Plugin {
 		this.registerCommands();
 
 		this.app.workspace.onLayoutReady(() => {
+			this.actions.recordLeafVisit(this.app.workspace.getMostRecentLeaf());
 			this.watchVimMode();
 			this.webviewBridge.ensureAll();
 			this.refreshModeIndicator();
@@ -109,13 +150,15 @@ export default class VimiumPlugin extends Plugin {
 	onunload(): void {
 		this.webviewBridge?.destroy();
 		this.hintEngine?.hide();
+		this.find?.destroy();
+		this.visual?.exit(false);
 		this.indicatorEl?.remove();
 		this.indicatorEl = null;
 		for (const cm of this.vimBoundCms) {
 			cm.off("vim-mode-change", this.onVimModeChange);
 		}
 		this.vimBoundCms.clear();
-		this.clearPending();
+		this.chordEngine?.reset();
 		this.restoreEditorConfig();
 	}
 
@@ -128,7 +171,6 @@ export default class VimiumPlugin extends Plugin {
 
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
-		// Keep live webview guests in sync with hint/scroll settings.
 		this.webviewBridge?.reinjectAll();
 	}
 
@@ -142,7 +184,6 @@ export default class VimiumPlugin extends Plugin {
 		this.applyForceReadingView(false);
 	}
 
-	/** Turn the editor's global Vim setting on, or restore what it was. */
 	applyNativeVim(enabled: boolean): void {
 		const vault = this.app.vault;
 		if (enabled) {
@@ -156,7 +197,6 @@ export default class VimiumPlugin extends Plugin {
 		}
 	}
 
-	/** Set the default view mode to Reading view, or restore what it was. */
 	applyForceReadingView(enabled: boolean): void {
 		const vault = this.app.vault;
 		if (enabled) {
@@ -171,7 +211,6 @@ export default class VimiumPlugin extends Plugin {
 		}
 	}
 
-	/** Turn the Web viewer (webview) integration on or off at runtime. */
 	applyWebviewIntegration(enabled: boolean): void {
 		this.webviewBridge?.setEnabled(enabled);
 		this.refreshModeIndicator();
@@ -181,37 +220,135 @@ export default class VimiumPlugin extends Plugin {
 		this.registerDomEvent(doc, "keydown", (e) => this.onKeyDown(e), {
 			capture: true,
 		});
+		this.registerDomEvent(
+			doc,
+			"mousedown",
+			() => {
+				if (this.visual.active) this.visual.exit(false);
+			},
+			{ capture: true }
+		);
 	}
 
 	// ---- commands -----------------------------------------------------------
 
 	private registerCommands(): void {
-		this.addCommand({
-			id: "show-hints",
-			name: "Show click hints",
-			callback: () => this.showHints(false),
-		});
-		this.addCommand({
-			id: "show-hints-new-tab",
-			name: "Show click hints (open in new tab)",
-			callback: () => this.showHints(true),
-		});
-		this.addCommand({
-			id: "enter-editing",
-			name: "Enter editing mode",
-			callback: () => void this.modeManager.enterEditing(),
-		});
-		this.addCommand({
-			id: "return-to-reading",
-			name: "Return to reading mode",
-			callback: () => void this.modeManager.exitToReading(),
-		});
+		const cmd = (id: string, name: string, callback: () => void) =>
+			this.addCommand({ id, name, callback });
+
+		cmd("show-hints", "Show click hints", () => this.showHints("click"));
+		cmd("show-hints-new-tab", "Show click hints (open in new tab)", () =>
+			this.showHints("new-tab")
+		);
+		cmd("show-hints-queue", "Show click hints (open multiple in new tabs)", () =>
+			this.showHints("queue")
+		);
+		cmd("copy-link-hints", "Copy link URL via hints (yf)", () =>
+			this.showHints("copy-url")
+		);
+		cmd("copy-link-text-hints", "Copy link text via hints (yl)", () =>
+			this.showHints("copy-text")
+		);
+		cmd("copy-current-path", "Copy current note path or page URL (yy)", () =>
+			void this.copyCurrentTarget()
+		);
+		cmd("copy-obsidian-uri", "Copy Obsidian URI or page URL (yu)", () =>
+			void this.copyCurrentUriOrUrl()
+		);
+		cmd("open-copied-current-tab", "Open copied link in current tab (p)", () =>
+			void this.actions.openCopiedTarget(false, (u, nt) =>
+				this.navigateWebviewIfActive(u, nt)
+			)
+		);
+		cmd("open-copied-new-tab", "Open copied link in new tab (P)", () =>
+			void this.actions.openCopiedTarget(true, (u, nt) =>
+				this.navigateWebviewIfActive(u, nt)
+			)
+		);
+		cmd("open-external", "Open active page or file externally (gx)", () =>
+			void this.openExternally()
+		);
+		cmd("omnibar-current-tab", "Open omnibar in current tab (o)", () =>
+			this.openOmnibar(false)
+		);
+		cmd("omnibar-new-tab", "Open omnibar in new tab (O)", () =>
+			this.openOmnibar(true)
+		);
+		cmd("tab-switcher", "Switch open tabs (T)", () =>
+			new TabSwitcherModal(this.app).open()
+		);
+		cmd("bookmark-search", "Open bookmark search (b)", () =>
+			this.openBookmarkSearch(false)
+		);
+		cmd("bookmark-search-new-tab", "Open bookmark search in new tab (B)", () =>
+			this.openBookmarkSearch(true)
+		);
+		cmd("duplicate-tab", "Duplicate current tab (yt)", () =>
+			void this.actions.duplicateTab(1)
+		);
+		cmd("toggle-pin-tab", "Pin or unpin current tab", () =>
+			this.actions.togglePinTab()
+		);
+		cmd("move-tab-left", "Move tab left (<<)", () =>
+			void this.actions.moveTab(-1, 1)
+		);
+		cmd("move-tab-right", "Move tab right (>>)", () =>
+			void this.actions.moveTab(1, 1)
+		);
+		cmd("move-tab-new-window", "Move tab to new window (W)", () =>
+			this.actions.moveTabToNewWindow()
+		);
+		cmd("first-tab", "Go to first tab (g0)", () => this.actions.firstTab(1));
+		cmd("last-tab", "Go to last tab (g$)", () => this.actions.lastTab(1));
+		cmd("visit-previous-tab", "Go to previously visited tab (^)", () =>
+			this.actions.visitPreviousTab(1)
+		);
+		cmd("close-tabs-left", "Close tabs on the left", () =>
+			this.actions.closeTabsRelative("left")
+		);
+		cmd("close-tabs-right", "Close tabs on the right", () =>
+			this.actions.closeTabsRelative("right")
+		);
+		cmd("close-other-tabs", "Close other tabs", () =>
+			this.actions.closeTabsRelative("other")
+		);
+		cmd("focus-pane-left", "Focus split pane left (gh)", () =>
+			this.actions.focusPaneDirection("left")
+		);
+		cmd("focus-pane-down", "Focus split pane below (gj)", () =>
+			this.actions.focusPaneDirection("down")
+		);
+		cmd("focus-pane-up", "Focus split pane above (gk)", () =>
+			this.actions.focusPaneDirection("up")
+		);
+		cmd("focus-pane-right", "Focus split pane right (gl)", () =>
+			this.actions.focusPaneDirection("right")
+		);
+		cmd("next-pane", "Focus next pane (gf)", () => this.actions.cyclePane(1));
+		cmd("toggle-view-source", "Toggle raw source view (gs)", () =>
+			void this.actions.toggleViewSource()
+		);
+		cmd("enter-visual-mode", "Enter reading visual / caret mode (v)", () =>
+			this.visual.enter(false)
+		);
+		cmd("enter-visual-line-mode", "Enter reading visual line mode (V)", () =>
+			this.visual.enter(true)
+		);
+		cmd("find-in-view", "Find in current view (/)", () => this.find.open());
+		cmd("show-help", "Show Vimium+ keybindings help (?)", () =>
+			HelpModal.toggle(this.app, this.settings)
+		);
+		cmd("enter-editing", "Enter editing mode", () =>
+			void this.modeManager.enterEditing()
+		);
+		cmd("return-to-reading", "Return to reading mode", () =>
+			void this.modeManager.exitToReading()
+		);
 	}
 
 	// ---- key routing --------------------------------------------------------
 
 	private onKeyDown(e: KeyboardEvent): void {
-		// Hint capture takes priority over everything else.
 		if (this.hintEngine.active) {
 			if (this.hintEngine.handleKey(e)) {
 				e.preventDefault();
@@ -220,9 +357,6 @@ export default class VimiumPlugin extends Plugin {
 			return;
 		}
 
-		// Letters for a guest (webview) hint session started from host focus
-		// are relayed into the page, since focus() after a keyboard tab-switch
-		// is not reliable.
 		if (this.webviewBridge.hintRelayActive) {
 			if (this.webviewBridge.relayHintKey(e.key)) {
 				e.preventDefault();
@@ -231,12 +365,11 @@ export default class VimiumPlugin extends Plugin {
 			return;
 		}
 
-		// A webview leaf is never a markdown editor, but the mode state can be
-		// stale "editing" there (syncFromView no-ops without a MarkdownView),
-		// so the editing branch must not swallow keys on webview leaves.
-		const webviewActive = this.webviewBridge.activeWebview() !== null;
-		if (!webviewActive && this.modeManager.mode === "editing") {
-			if (e.key === "Escape" && !hasModifier(e)) {
+		if (this.find.active) return;
+
+		const webview = this.webviewBridge.activeWebview();
+		if (!webview && this.modeManager.mode === "editing") {
+			if (isVimEscape(e, Platform.isMacOS)) {
 				if (this.modeManager.handleEditingEscape(this.vimInsert)) {
 					e.preventDefault();
 					e.stopPropagation();
@@ -245,189 +378,288 @@ export default class VimiumPlugin extends Plugin {
 			return;
 		}
 
-		// --- reading mode ---
 		if (isEditableTarget()) return;
-		// Leave OS/Obsidian shortcuts (Ctrl/Cmd/Alt) untouched. Shift is ours.
-		if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-		if (this.handleReadingKey(e)) {
+		const token = normalizeKeyEvent(e, Platform.isMacOS);
+		if (!token) return;
+
+		if (this.marks.active) {
+			const ctx = webview
+				? {
+						url: webview.getURL?.() ?? "",
+						getPos: () => this.webviewBridge.getScroll(webview),
+						setPos: (p: { top: number; left: number }) =>
+							this.webviewBridge.setScroll(webview, p),
+					}
+				: undefined;
+			if (this.marks.handleKey(token, ctx)) {
+				e.preventDefault();
+				e.stopPropagation();
+			}
+			return;
+		}
+
+		if (this.visual.active) {
+			if (this.visual.handleKey(token)) {
+				e.preventDefault();
+				e.stopPropagation();
+			}
+			return;
+		}
+
+		if (this.chordEngine.feed(token)) {
 			e.preventDefault();
 			e.stopPropagation();
 		}
 	}
 
-	private handleReadingKey(e: KeyboardEvent): boolean {
-		// Pure modifier presses must not pollute the sequence buffer.
-		if (e.key === "Shift") return false;
-		return this.feedKey(e.key);
-	}
+	private sequenceTargets(): SequenceTarget[] {
+		const targets: SequenceTarget[] = [];
 
-	/**
-	 * Advance the key-sequence state machine with one key. Custom bindings
-	 * (which may be multi-key sequences like "gT") and the built-in `gg` chord
-	 * are matched longest-first; while the typed keys are still a prefix of
-	 * some sequence they are buffered until the chord timeout resolves the
-	 * ambiguity. Custom bindings win over built-ins on an equal match.
-	 */
-	private feedKey(key: string): boolean {
-		const hadPending = this.pendingKeys.length > 0;
-		const candidate = this.pendingKeys + key;
-		const targets = this.sequenceTargets();
-		const exact = targets.find((t) => t.seq === candidate);
-		const extendable = targets.some(
-			(t) => t.seq.length > candidate.length && t.seq.startsWith(candidate)
-		);
-
-		if (extendable) {
-			this.setPending(candidate, exact);
-			return true;
-		}
-		this.clearPending();
-		if (exact) {
-			exact.run();
-			return true;
-		}
-		if (hadPending) {
-			// Dead-end chord: drop the buffered prefix, give this key a fresh start.
-			return this.feedKey(key);
-		}
-		return this.runBuiltinKey(key);
-	}
-
-	/** Every multi-key-capable target: custom bindings and terminal commands first, then `gg`. */
-	private sequenceTargets(): { seq: string; run: () => void }[] {
-		const targets: { seq: string; run: () => void }[] = this.settings.keyBindings
-			.filter((b) => b.key.length > 0 && b.commandId)
-			.map((b) => ({
-				seq: b.key,
-				run: () => void this.app.commands.executeCommandById(b.commandId),
-			}));
-		for (const cmd of this.settings.terminalCommands) {
-			if (cmd.key.length > 0 && cmd.command) {
+		for (const b of this.settings.keyBindings) {
+			if (!b.key || !b.commandId) continue;
+			const tokens = tokenizeSequence(b.key);
+			if (tokens.length > 0) {
 				targets.push({
-					seq: cmd.key,
+					tokens,
+					run: () => void this.app.commands.executeCommandById(b.commandId),
+				});
+			}
+		}
+
+		for (const cmd of this.settings.terminalCommands) {
+			if (!cmd.key || !cmd.command) continue;
+			const tokens = tokenizeSequence(cmd.key);
+			if (tokens.length > 0) {
+				targets.push({
+					tokens,
 					run: () => runTerminalCommand(this.app, cmd.command),
 				});
 			}
 		}
-		targets.push({
-			seq: "gg",
-			run: () => {
-				const webview = this.webviewBridge.activeWebview();
-				if (webview) this.webviewBridge.run(webview, "top");
-				else this.scroller.toTop();
-			},
-		});
+
+		targets.push(...this.builtinTargets());
 		return targets;
 	}
 
-	private setPending(candidate: string, exact?: { run: () => void }): void {
-		this.clearPending();
-		this.pendingKeys = candidate;
-		this.pendingTimer = window.setTimeout(() => {
-			this.pendingKeys = "";
-			this.pendingTimer = null;
-			// The sequence was never completed: fall back to what the buffered
-			// keys meant on their own (a shorter custom binding, or a built-in).
-			if (exact) {
-				exact.run();
-			} else if (candidate.length === 1) {
-				this.runBuiltinKey(candidate);
-			}
-		}, VimiumPlugin.CHORD_TIMEOUT_MS);
+	private builtinTargets(): SequenceTarget[] {
+		const wv = () => this.webviewBridge.activeWebview();
+		const hostOrGuest = (
+			guestAction: Parameters<WebviewBridge["run"]>[1],
+			hostFn: (count: number) => void
+		) => (count: number) => {
+			const webview = wv();
+			if (webview) this.webviewBridge.run(webview, guestAction, count);
+			else hostFn(count);
+		};
+
+		const seq = (s: string, run: (count: number) => void): SequenceTarget => ({
+			tokens: tokenizeSequence(s),
+			run,
+		});
+
+		return [
+			// Scrolling & page navigation
+			seq("j", hostOrGuest("scrollDown", (c) => this.scroller.lineDown(this.settings.scrollStep, c))),
+			seq("k", hostOrGuest("scrollUp", (c) => this.scroller.lineUp(this.settings.scrollStep, c))),
+			seq("h", hostOrGuest("scrollLeft", (c) => this.scroller.lineLeft(this.settings.scrollStep, c))),
+			seq("l", hostOrGuest("scrollRight", (c) => this.scroller.lineRight(this.settings.scrollStep, c))),
+			seq("<c-y>", hostOrGuest("scrollUp", (c) => this.scroller.lineUp(this.settings.scrollStep, c))),
+			seq("d", hostOrGuest("halfDown", (c) => this.scroller.halfPageDown(c))),
+			seq("u", hostOrGuest("halfUp", (c) => this.scroller.halfPageUp(c))),
+			seq("<c-d>", hostOrGuest("halfDown", (c) => this.scroller.halfPageDown(c))),
+			seq("<c-u>", hostOrGuest("halfUp", (c) => this.scroller.halfPageUp(c))),
+			seq(
+				"gg",
+				hostOrGuest("top", (c) => {
+					this.marks.savePreviousPosition();
+					this.scroller.toTop(this.settings.scrollStep, c);
+				})
+			),
+			seq(
+				"G",
+				hostOrGuest("bottom", () => {
+					this.marks.savePreviousPosition();
+					this.scroller.toBottom();
+				})
+			),
+			seq("0", hostOrGuest("scrollToLeft", () => this.scroller.toLeft())),
+			seq("$", hostOrGuest("scrollToRight", () => this.scroller.toRight())),
+			seq("zH", hostOrGuest("scrollToLeft", () => this.scroller.toLeft())),
+			seq("zL", hostOrGuest("scrollToRight", () => this.scroller.toRight())),
+			seq("zh", hostOrGuest("scrollLeft", (c) => this.scroller.lineLeft(this.settings.scrollStep, c))),
+			seq("zl", hostOrGuest("scrollRight", (c) => this.scroller.lineRight(this.settings.scrollStep, c))),
+			seq("zz", hostOrGuest("center", () => this.scroller.center())),
+			seq("r", () => {
+				const webview = wv();
+				if (webview) this.webviewBridge.reload(webview, false);
+				else this.actions.rerenderActiveNote();
+			}),
+			seq("R", () => {
+				const webview = wv();
+				if (webview) this.webviewBridge.reload(webview, true);
+				else this.actions.rerenderActiveNote();
+			}),
+			seq("yy", () => void this.copyCurrentTarget()),
+			seq("yu", () => void this.copyCurrentUriOrUrl()),
+			seq("p", () =>
+				void this.actions.openCopiedTarget(false, (u, nt) =>
+					this.navigateWebviewIfActive(u, nt)
+				)
+			),
+			seq("P", () =>
+				void this.actions.openCopiedTarget(true, (u, nt) =>
+					this.navigateWebviewIfActive(u, nt)
+				)
+			),
+			seq("gx", () => void this.openExternally()),
+			seq("gi", hostOrGuest("focusInput", (c) => this.actions.focusFirstInput(c))),
+			seq(
+				"[[",
+				hostOrGuest("goPrevious", (c) => {
+					this.marks.savePreviousPosition();
+					this.actions.jumpHeading(-1, c);
+				})
+			),
+			seq(
+				"]]",
+				hostOrGuest("goNext", (c) => {
+					this.marks.savePreviousPosition();
+					this.actions.jumpHeading(1, c);
+				})
+			),
+			seq("[h", (c) => {
+				this.marks.savePreviousPosition();
+				this.actions.jumpHeading(-1, c);
+			}),
+			seq("]h", (c) => {
+				this.marks.savePreviousPosition();
+				this.actions.jumpHeading(1, c);
+			}),
+			seq("gu", hostOrGuest("goUp", () => this.actions.goUpObsidian(false))),
+			seq("gU", hostOrGuest("goToRoot", () => this.actions.goUpObsidian(true))),
+			seq("gs", hostOrGuest("toggleViewSource", () => void this.actions.toggleViewSource())),
+			seq("i", () => void this.modeManager.enterEditing()),
+
+			// Link hints
+			seq("f", (c) => this.showHints("click", c)),
+			seq("F", (c) => this.showHints("new-tab", c)),
+			seq("<a-f>", () => this.showHints("queue", 1)),
+			seq("yf", () => this.showHints("copy-url", 1)),
+			seq("yl", () => this.showHints("copy-text", 1)),
+
+			// Find
+			seq("/", hostOrGuest("enterFind", () => this.find.open())),
+			seq("n", hostOrGuest("findNext", (c) => this.find.findNext(false, c))),
+			seq("N", hostOrGuest("findPrev", (c) => this.find.findNext(true, c))),
+			seq("*", hostOrGuest("findSelected", (c) => this.find.findSelected(false, c))),
+			seq("#", hostOrGuest("findSelectedBackwards", (c) => this.find.findSelected(true, c))),
+
+			// Omnibar & switchers
+			seq("o", () => this.openOmnibar(false)),
+			seq("O", () => this.openOmnibar(true)),
+			seq("b", () => this.openBookmarkSearch(false)),
+			seq("B", () => this.openBookmarkSearch(true)),
+			seq("T", () => new TabSwitcherModal(this.app).open()),
+			seq(":", () => this.app.commands.executeCommandById("command-palette:open")),
+			seq("ge", () => void this.openEditUrl(false)),
+			seq("gE", () => void this.openEditUrl(true)),
+
+			// History
+			seq("H", hostOrGuest("historyBack", (c) => this.actions.repeatCommand("app:go-back", c))),
+			seq("L", hostOrGuest("historyForward", (c) => this.actions.repeatCommand("app:go-forward", c))),
+
+			// Tabs, splits & zoom (J = prev, K = next, matching Vimium)
+			seq("J", (c) => this.actions.repeatCommand("workspace:previous-tab", c)),
+			seq("K", (c) => this.actions.repeatCommand("workspace:next-tab", c)),
+			seq("gT", (c) => this.actions.repeatCommand("workspace:previous-tab", c)),
+			seq("gt", (c) => this.actions.repeatCommand("workspace:next-tab", c)),
+			seq("^", (c) => this.actions.visitPreviousTab(c)),
+			seq("g0", (c) => this.actions.firstTab(c)),
+			seq("g$", (c) => this.actions.lastTab(c)),
+			seq("<<", (c) => void this.actions.moveTab(-1, c)),
+			seq(">>", (c) => void this.actions.moveTab(1, c)),
+			seq("t", (c) => this.actions.repeatCommand("workspace:new-tab", c)),
+			seq("yt", (c) => void this.actions.duplicateTab(c)),
+			seq("x", (c) => this.actions.repeatCommand("workspace:close", c)),
+			seq("X", (c) => this.actions.repeatCommand("workspace:undo-close-pane", c)),
+			seq("W", () => this.actions.moveTabToNewWindow()),
+			seq("<a-p>", () => this.actions.togglePinTab()),
+			seq("gp", () => this.actions.togglePinTab()),
+			seq("<a-m>", () => {
+				const webview = wv();
+				if (webview) this.webviewBridge.toggleMute(webview);
+			}),
+			seq("gf", (c) => this.actions.cyclePane(c)),
+			seq("gF", () => this.actions.focusMainPane()),
+			seq("gh", () => this.actions.focusPaneDirection("left")),
+			seq("gj", () => this.actions.focusPaneDirection("down")),
+			seq("gk", () => this.actions.focusPaneDirection("up")),
+			seq("gl", () => this.actions.focusPaneDirection("right")),
+			seq("zi", (c) => this.zoomActive("in", c)),
+			seq("zo", (c) => this.zoomActive("out", c)),
+			seq("z0", () => this.zoomActive("reset", 1)),
+
+			// Marks
+			seq("m", () => this.marks.beginCreate()),
+			seq("`", () => this.marks.beginGoto()),
+			seq("'", () => this.marks.beginGoto()),
+
+			// Visual & caret mode
+			seq("v", hostOrGuest("enterVisual", () => this.visual.enter(false))),
+			seq("V", hostOrGuest("enterVisualLine", () => this.visual.enter(true))),
+
+			// Help
+			seq("?", () => HelpModal.toggle(this.app, this.settings)),
+		];
 	}
 
-	private clearPending(): void {
-		this.pendingKeys = "";
-		if (this.pendingTimer !== null) {
-			window.clearTimeout(this.pendingTimer);
-			this.pendingTimer = null;
-		}
-	}
+	// ---- shared dispatchers -------------------------------------------------
 
-	private static readonly CHORD_TIMEOUT_MS = 600;
-
-	private runBuiltinKey(key: string): boolean {
-		// On a webview (Web viewer) leaf with host focus, scroll/hint/history
-		// keys are forwarded into the guest page; everything else keeps its
-		// normal Obsidian behavior.
+	private showHints(mode: HintMode, count = 1): void {
 		const webview = this.webviewBridge.activeWebview();
-		switch (key) {
-			case "f":
-				this.showHints(false);
-				return true;
-			case "F":
-				this.showHints(true);
-				return true;
-			case "j":
-				if (webview) this.webviewBridge.run(webview, "scrollDown");
-				else this.scroller.lineDown(this.settings.scrollStep);
-				return true;
-			case "k":
-				if (webview) this.webviewBridge.run(webview, "scrollUp");
-				else this.scroller.lineUp(this.settings.scrollStep);
-				return true;
-			case "J":
-				this.app.commands.executeCommandById("workspace:next-tab");
-				return true;
-			case "K":
-				this.app.commands.executeCommandById("workspace:previous-tab");
-				return true;
-			case "d":
-				if (webview) this.webviewBridge.run(webview, "halfDown");
-				else this.scroller.halfPageDown();
-				return true;
-			case "u":
-				if (webview) this.webviewBridge.run(webview, "halfUp");
-				else this.scroller.halfPageUp();
-				return true;
-			case "G":
-				if (webview) this.webviewBridge.run(webview, "bottom");
-				else this.scroller.toBottom();
-				return true;
-			case "i":
-				void this.modeManager.enterEditing();
-				return true;
-			case "b":
-				this.openBookmarkSearch(false);
-				return true;
-			case "B":
-				this.openBookmarkSearch(true);
-				return true;
-			case "O":
-				this.openOmnibar();
-				return true;
-			case "/":
-				this.app.commands.executeCommandById("editor:open-search");
-				return true;
-			case "t":
-				this.app.commands.executeCommandById("workspace:new-tab");
-				return true;
-			case "x":
-				this.app.commands.executeCommandById("workspace:close");
-				return true;
-			case "X":
-				this.app.commands.executeCommandById("workspace:undo-close-pane");
-				return true;
-			case "H":
-				// Page history on a web tab; Obsidian leaf history elsewhere.
-				if (webview) this.webviewBridge.run(webview, "historyBack");
-				else this.app.commands.executeCommandById("app:go-back");
-				return true;
-			case "L":
-				if (webview) this.webviewBridge.run(webview, "historyForward");
-				else this.app.commands.executeCommandById("app:go-forward");
-				return true;
-		}
-
-		return false;
+		if (webview) this.webviewBridge.startHints(webview, mode, count);
+		else this.hintEngine.show(mode, count);
 	}
 
-	/** Hints on the active surface: the webview guest if present, else the host. */
-	private showHints(newTab: boolean): void {
+	private async copyCurrentTarget(): Promise<void> {
 		const webview = this.webviewBridge.activeWebview();
-		if (webview) this.webviewBridge.startHints(webview, newTab);
-		else this.hintEngine.show(newTab);
+		if (webview) {
+			this.webviewBridge.run(webview, "copyUrl");
+			return;
+		}
+		await this.actions.copyCurrentPath();
+	}
+
+	private async copyCurrentUriOrUrl(): Promise<void> {
+		const webview = this.webviewBridge.activeWebview();
+		if (webview) {
+			this.webviewBridge.run(webview, "copyUrl");
+			return;
+		}
+		await this.actions.copyCurrentUri();
+	}
+
+	private async openExternally(): Promise<void> {
+		const webview = this.webviewBridge.activeWebview();
+		if (webview) {
+			const url = await this.webviewBridge.getUrl(webview);
+			if (url) this.actions.openExternalUrl(url);
+			return;
+		}
+		this.actions.openCurrentFileExternally();
+	}
+
+	private zoomActive(direction: "in" | "out" | "reset", count: number): void {
+		const webview = this.webviewBridge.activeWebview();
+		if (webview) this.webviewBridge.zoom(webview, direction, count);
+		else this.actions.zoom(direction, count);
+	}
+
+	private navigateWebviewIfActive(url: string, newTab: boolean): boolean {
+		const webview = this.webviewBridge.activeWebview();
+		if (!webview) return false;
+		return this.webviewBridge.navigate(webview, url, newTab);
 	}
 
 	private openBookmarkSearch(newTab: boolean): void {
@@ -439,14 +671,130 @@ export default class VimiumPlugin extends Plugin {
 		).open();
 	}
 
-	/** `O`: bookmarks + recent files + raw URLs, opening in a new tab. */
-	private openOmnibar(): void {
-		const items = collectBookmarkItems(this.app);
-		const seen = new Set(items.map((i) => i.detail));
-		for (const item of collectRecentFileItems(this.app)) {
-			if (!seen.has(item.detail)) items.push(item);
+	private openOmnibar(newTab: boolean, initialQuery = ""): void {
+		const items = collectAllOmniItems(this.app, (url, nt) =>
+			this.navigateWebviewIfActive(url, nt)
+		);
+		new OmniOpenModal(
+			this.app,
+			items,
+			newTab,
+			true,
+			initialQuery,
+			(url, nt) => this.navigateWebviewIfActive(url, nt)
+		).open();
+	}
+
+	private async openEditUrl(newTab: boolean, prefilledUrl?: string): Promise<void> {
+		let initial = prefilledUrl ?? "";
+		if (!initial) {
+			const webview = this.webviewBridge.activeWebview();
+			if (webview) {
+				initial = await this.webviewBridge.getUrl(webview);
+			} else {
+				initial = this.app.workspace.getActiveFile()?.path ?? "";
+			}
 		}
-		new OmniOpenModal(this.app, items, true, true).open();
+		this.openOmnibar(newTab, initial);
+	}
+
+	private handleTabAction(action: string, count: number): void {
+		switch (action) {
+			case "next":
+				this.actions.repeatCommand("workspace:next-tab", count);
+				break;
+			case "prev":
+				this.actions.repeatCommand("workspace:previous-tab", count);
+				break;
+			case "first":
+				this.actions.firstTab(count);
+				break;
+			case "last":
+				this.actions.lastTab(count);
+				break;
+			case "prevVisited":
+				this.actions.visitPreviousTab(count);
+				break;
+			case "moveLeft":
+				void this.actions.moveTab(-1, count);
+				break;
+			case "moveRight":
+				void this.actions.moveTab(1, count);
+				break;
+			case "new":
+				this.actions.repeatCommand("workspace:new-tab", count);
+				break;
+			case "duplicate":
+				void this.actions.duplicateTab(count);
+				break;
+			case "close":
+				this.actions.repeatCommand("workspace:close", count);
+				break;
+			case "restore":
+				this.actions.repeatCommand("workspace:undo-close-pane", count);
+				break;
+			case "pin":
+				this.actions.togglePinTab();
+				break;
+			case "popout":
+				this.actions.moveTabToNewWindow();
+				break;
+		}
+	}
+
+	private handlePaneAction(action: string, count: number): void {
+		switch (action) {
+			case "next":
+				this.actions.cyclePane(count);
+				break;
+			case "main":
+				this.actions.focusMainPane();
+				break;
+			case "left":
+				this.actions.focusPaneDirection("left");
+				break;
+			case "down":
+				this.actions.focusPaneDirection("down");
+				break;
+			case "up":
+				this.actions.focusPaneDirection("up");
+				break;
+			case "right":
+				this.actions.focusPaneDirection("right");
+				break;
+		}
+	}
+
+	private handleUiAction(target: string, url?: string): void {
+		switch (target) {
+			case "omniCurrent":
+				this.openOmnibar(false);
+				break;
+			case "omniNew":
+				this.openOmnibar(true);
+				break;
+			case "bookmarksCurrent":
+				this.openBookmarkSearch(false);
+				break;
+			case "bookmarksNew":
+				this.openBookmarkSearch(true);
+				break;
+			case "tabSwitcher":
+				new TabSwitcherModal(this.app).open();
+				break;
+			case "commandPalette":
+				this.app.commands.executeCommandById("command-palette:open");
+				break;
+			case "editUrl":
+				void this.openEditUrl(false, url);
+				break;
+			case "editUrlNew":
+				void this.openEditUrl(true, url);
+				break;
+			case "help":
+				HelpModal.toggle(this.app, this.settings);
+				break;
+		}
 	}
 
 	// ---- mode indicator -----------------------------------------------------
@@ -461,20 +809,56 @@ export default class VimiumPlugin extends Plugin {
 			this.indicatorEl = this.addStatusBarItem();
 			this.indicatorEl.addClass("vimium-mode-indicator");
 		}
-		if (this.webviewBridge?.activeWebview()) {
-			this.indicatorEl.setText("WEB");
-			this.indicatorEl.toggleClass("mod-normal", false);
-			this.indicatorEl.toggleClass("mod-insert", false);
+
+		const resetMods = () => {
+			this.indicatorEl?.toggleClass("mod-normal", false);
+			this.indicatorEl?.toggleClass("mod-insert", false);
+			this.indicatorEl?.toggleClass("mod-visual", false);
+			this.indicatorEl?.toggleClass("mod-find", false);
+		};
+
+		if (this.marks?.active) {
+			resetMods();
+			this.indicatorEl.toggleClass("mod-find", true);
+			this.indicatorEl.setText("MARK");
 			return;
 		}
+		if (this.find?.active) {
+			resetMods();
+			this.indicatorEl.toggleClass("mod-find", true);
+			this.indicatorEl.setText("FIND");
+			return;
+		}
+		if (this.visual?.active) {
+			resetMods();
+			this.indicatorEl.toggleClass("mod-visual", true);
+			const label =
+				this.visual.mode === "line"
+					? "V-LINE"
+					: this.visual.mode === "caret"
+						? "CARET"
+						: "VISUAL";
+			const pending = this.visual.pendingLabel;
+			this.indicatorEl.setText(pending ? `${label} · ${pending}` : label);
+			return;
+		}
+		if (this.webviewBridge?.activeWebview()) {
+			resetMods();
+			const pending = this.chordEngine?.pendingLabel;
+			this.indicatorEl.setText(pending ? `WEB · ${pending}` : "WEB");
+			return;
+		}
+
 		const editing = this.modeManager.mode === "editing";
 		const insert = editing && this.vimInsert;
-		this.indicatorEl.setText(insert ? "INSERT" : editing ? "NORMAL" : "READING");
+		resetMods();
 		this.indicatorEl.toggleClass("mod-normal", editing && !insert);
 		this.indicatorEl.toggleClass("mod-insert", insert);
+		const base = insert ? "INSERT" : editing ? "NORMAL" : "READING";
+		const pending = !editing ? this.chordEngine?.pendingLabel : "";
+		this.indicatorEl.setText(pending ? `${base} · ${pending}` : base);
 	}
 
-	/** Subscribe to the active editor's vim adapter so the indicator can reflect insert mode. */
 	private watchVimMode(): void {
 		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
 		const cm = (
@@ -495,7 +879,6 @@ export default class VimiumPlugin extends Plugin {
 	};
 }
 
-/** The CM5-flavoured vim adapter Obsidian attaches to markdown editors. */
 interface VimAwareCm {
 	on(
 		event: "vim-mode-change",
@@ -507,11 +890,6 @@ interface VimAwareCm {
 	): void;
 }
 
-function hasModifier(e: KeyboardEvent): boolean {
-	return e.ctrlKey || e.metaKey || e.altKey || e.shiftKey;
-}
-
-/** True when focus is in a text field where our keys must not be hijacked. */
 function isEditableTarget(): boolean {
 	const el = activeDocument.activeElement as HTMLElement | null;
 	if (!el) return false;
