@@ -13,6 +13,7 @@ declare module "obsidian" {
 				id: "bookmarks"
 			): BookmarksPluginInstance | null;
 		};
+		openWithDefaultApp?(path: string): void;
 	}
 
 	/** An entry in the Bookmarks core plugin's (possibly nested) item tree. */
