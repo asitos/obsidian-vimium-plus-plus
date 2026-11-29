@@ -24,6 +24,7 @@ jobs:
         run: |
           npm ci
           npm run build
+          node scripts/verify.mjs
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -38,7 +39,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF#refs/tags/}"
+          if [ -f RELEASE.md ]; then
+            notes_flag=(--notes-file RELEASE.md)
+          else
+            notes_flag=(--generate-notes)
+          fi
           gh release create "$tag" \
             --title "$tag" \
-            --generate-notes \
+            "${notes_flag[@]}" \
             main.js manifest.json styles.css
