@@ -9,3 +9,4 @@ data.json
 # editors / os
 .DS_Store
 *.log
+.codegraph/
